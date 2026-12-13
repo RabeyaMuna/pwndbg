@@ -1,105 +1,138 @@
-name: Unit tests
+name: Tests
 on:
   push:
     branches:
       - dev
-    paths:
-      - '!mkdocs.yml'
-      - '!docs/**'      
   pull_request:
 
+concurrency:
+  # PRs: cancel in-progress runs (only test latest)
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  tests:
+  # Use dorny/paths-filter instead of on.paths so that skipped jobs report
+  # as passed to branch protection, allowing docs-only PRs to merge.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          predicate-quantifier: 'every'
+          filters: |
+            code:
+              - '**'
+              - '!mkdocs.yml'
+              - '!docs/**'
+              - '!*.md'
+
+  tests-using-nix:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-20.04]
+        os: [ubuntu-24.04]
+        type: [qemu-user-tests, qemu-system-tests, tests, unit-tests]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
+    env:
+      TMPDIR: /tmp
     steps:
-    - uses: actions/checkout@v3
-    - name: Cache for pip
-      uses: actions/cache@v3
-      with:
-        path: ~/.cache/pip
-        key: ${{ matrix.os }}-cache-pip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
 
-    - name: Install dependencies
-      run: |
-        ./setup.sh
-        ./setup-dev.sh
+      - name: Cache jemalloc build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pwndbg
+          key: ${{ runner.os }}-jemalloc-${{ hashFiles('setup-dev.sh') }}
 
-    - name: Python version info
-      run: |
-        echo 'GDB py:'
-        gdb --batch --quiet --nx --nh --ex 'py import sys; print(sys.version)'
-        echo 'Installed py:'
-        ./.venv/bin/python -V
-        echo 'Installed packages:'
-        ./.venv/bin/python -m pip freeze
+      - name: Install dependencies
+        run: |
+          ./setup-dev.sh --install-only
 
-    # We set `kernel.yama.ptrace_scope=0` for `attachp` command tests
-    - name: Run tests
-      run: |
-        mkdir .cov
-        sudo sysctl -w kernel.yama.ptrace_scope=0
-        ./tests.sh --cov
+      - name: install uv
+        run: nix profile install --inputs-from . nixpkgs#uv
 
-    - name: Process coverage data
-      if: matrix.os == 'ubuntu-22.04'
-      run: |
-        ./.venv/bin/coverage combine
-        ./.venv/bin/coverage xml
+      - name: Build pwndbg
+        run: |
+          nix build '.#pwndbg-dev' --accept-flake-config -o result
 
-    - name: "Upload coverage to Codecov"
-      if: matrix.os == 'ubuntu-22.04'
-      uses: codecov/codecov-action@v3
+      # We set `kernel.yama.ptrace_scope=0` for `attachp` command tests
+      - name: Setup
+        run: |
+          sudo sysctl -w kernel.yama.ptrace_scope=0
 
-  qemu-tests:
-    runs-on: [ubuntu-22.04]
-    timeout-minutes: 30
+      - name: Run tests
+        if: matrix.type == 'unit-tests'
+        run: |
+          ./unit-tests.sh
+
+      - name: Run GDB Tests
+        if: matrix.type == 'tests'
+        run: |
+          ./tests.sh --nix -d gdb -g gdb
+
+      - name: Run DBG Tests on GDB
+        if: matrix.type == 'tests'
+        run: |
+          ./tests.sh --nix -d gdb -g dbg
+
+      - name: Run cross-arch tests
+        if: matrix.type == 'qemu-user-tests'
+        run: |
+          ./tests.sh --nix -d gdb -g cross-arch-user
+
+      - name: Download QEMU images
+        if: matrix.type == 'qemu-system-tests'
+        run: |
+          # Would happen in the next step as well, but this way
+          # it looks nicer in the CI.
+          ./tests/library/qemu_system/download-kernel-images.sh
+
+      - name: Run kernel tests
+        if: matrix.type == 'qemu-system-tests'
+        run: |
+          ./kernel-tests.sh --nix
+
+  qemu-system-tests:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: [ubuntu-24.04]
+    timeout-minutes: 40
     steps:
-    - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - name: Cache for pip
-      uses: actions/cache@v3
-      with:
-        path: ~/.cache/pip
-        key: ${{ matrix.os }}-cache-pip
+      - name: Cache uv downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
 
-    - name: Install dependencies
-      run: |
-        ./setup.sh
-        ./setup-dev.sh
-        mkdir .cov
+      - name: Cache jemalloc build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pwndbg
+          key: ${{ runner.os }}-jemalloc-${{ hashFiles('setup-dev.sh') }}
 
-    - name: Set up cache for QEMU images
-      id: qemu-cache
-      uses: actions/cache@v3
-      with:
-        path: ./tests/qemu-tests/images
-        key: ${{ matrix.os }}-cache-qemu-images
+      - name: Setup pwndbg
+        run: |
+          ./setup.sh
+          ./setup-dev.sh
 
-    - name: Download images
-      run: |
-        ./tests/qemu-tests/download_images.sh
+      - name: Download images
+        run: |
+          ./tests/library/qemu_system/download-kernel-images.sh
 
-    # We set `kernel.yama.ptrace_scope=0` for `gdb-pt-dump`
-    - name: Run tests
-      working-directory: ./tests/qemu-tests
-      run: |
-        sudo sysctl -w kernel.yama.ptrace_scope=0
-        ./tests.sh --cov
-
-    - name: Run qemu-user tests
-      working-directory: ./tests/qemu-tests
-      run: |
-        ./test_qemu.sh
-
-    - name: Process coverage data
-      run: |
-        ./.venv/bin/coverage combine
-        ./.venv/bin/coverage xml
-
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v3
+      # We set `kernel.yama.ptrace_scope=0` for `gdb-pt-dump`
+      - name: Run kernel tests
+        run: |
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+          ./kernel-tests.sh
